@@ -113,6 +113,8 @@ from ui.nemo_setup import (
     remove_nemo_action,
 )
 from ui.progress_dialog import ProgressDialog
+from ui.space_view import CHART_TAB_TITLE, LIST_TAB_TITLE, SpaceChart, SpaceList
+from services.space_tree import build_tree, measure_matches, merge_entries, unique_bytes
 from ui.window_icon import WM_CLASS_NAME, apply_window_icon, glyph_photo_image
 import version
 from datetime import datetime
@@ -765,19 +767,29 @@ def cleanup_table_row(result: Dict[str, Any]) -> Dict[str, str]:
     }
 
 
-def selected_potential_bytes(sizes: Dict[str, int], selection: Dict[str, bool]) -> int:
+def selected_potential_bytes(
+    sizes: Dict[str, int],
+    selection: Dict[str, bool],
+    entries: Optional[Dict[str, Any]] = None,
+) -> int:
     """
     Sum the measured sizes of all currently selected measurable categories.
 
-    This is the amount a cleanup would free with the current selection.
+    This is the amount a cleanup would free with the current selection. With the
+    path entries of the last scan, folders that several categories clean are
+    counted once, the same way the chart and the list count them.
 
     :param sizes: Measured size in bytes per category key.
     :param selection: Mapping of selection name to bool.
+    :param entries: Optional merged path entries of the last scan.
     :return: Total size in bytes.
     """
-    return sum(
-        sizes.get(key, 0) for key in MEASURABLE_KEYS if selection.get(key)
-    )
+    keys = {key for key in MEASURABLE_KEYS if selection.get(key)}
+    if not entries:
+        return sum(sizes.get(key, 0) for key in keys)
+    total, covered = unique_bytes(entries, keys)
+    # A category without any entry (its measurement failed) still counts.
+    return total + sum(sizes.get(key, 0) for key in keys - covered)
 
 
 def projection_table_row(free_bytes: int, potential_bytes: int) -> Dict[str, str]:
@@ -1572,6 +1584,37 @@ def split_user_targets(
 
 # ----------------------------- Background job reporting -----------------------------
 
+def match_key(
+    key: str, patterns: Dict[str, List[str]], cache: Dict[str, int],
+) -> List[Tuple[str, int]]:
+    """
+    Measure every path a category would clean, for the chart and the list.
+
+    Failures only leave this category out of the directory view.
+
+    :param key: Category key.
+    :param patterns: Patterns per category.
+    :param cache: Sizes of user paths already measured in this scan.
+    :return: List of (path, size in bytes).
+    """
+    entries = patterns.get(key, [])
+    if not entries:
+        return []
+    try:
+        if key in ROOT_MEASURABLE_KEYS:
+            return HELPER.get_matches(entries)
+
+        def cached_size(path: str) -> int:
+            """Measure a path once per scan."""
+            if path not in cache:
+                cache[path] = size_of_path(path)
+            return cache[path]
+
+        return measure_matches(entries, cached_size, is_protected_path)
+    except Exception:
+        return []
+
+
 class JobReporter:
     """
     Thread safe progress reporter used by background workers.
@@ -1765,6 +1808,19 @@ class RootHelper:
         except Exception:
             return 0
 
+    def get_matches(self, patterns: List[str]) -> List[Tuple[str, int]]:
+        """
+        Measure every match of root patterns on its own using the helper.
+
+        :param patterns: List of glob patterns (root accessible).
+        :return: List of (path, size in bytes), empty on error.
+        """
+        try:
+            data = self._rpc({"action": "get_matches", "args": {"patterns": patterns}})
+            return [(str(path), int(size)) for path, size in data]
+        except Exception:
+            return []
+
 
 HELPER = RootHelper()
 
@@ -1872,6 +1928,7 @@ class MintCleanerApp(tk.Tk):
 
         # Bookkeeping
         self.sizes_before: Dict[str, int] = {}
+        self.space_entries: Dict[str, Any] = {}
         self.widgets: Dict[str, tk.Checkbutton] = {}
         self.base_text: Dict[str, str] = {}
 
@@ -2079,6 +2136,10 @@ class MintCleanerApp(tk.Tk):
 
         sys_tab = self._create_scrollable_tab(notebook, "System (root)")
         user_tab = self._create_scrollable_tab(notebook, f"User ({self.username})")
+
+        # The chart and list tabs join the notebook after the first scan.
+        self.space_chart = SpaceChart(notebook, human_size)
+        self.space_list = SpaceList(notebook, human_size)
 
         checkbox_opts = {
             "font": ("Segoe UI", 10),
@@ -2719,6 +2780,7 @@ class MintCleanerApp(tk.Tk):
         Refresh the projection after a category checkbox click.
         """
         self._show_projection()
+        self._refresh_space_views()
 
     def _measurable_key_vars(self) -> Dict[str, tk.BooleanVar]:
         """
@@ -2843,6 +2905,8 @@ class MintCleanerApp(tk.Tk):
         patterns = {key: list(value) for key, value in self.patterns.items()}
         sizes: Dict[str, int] = {}
         discovered: Dict[str, List[str]] = {}
+        matches: Dict[str, List[Tuple[str, int]]] = {}
+        match_sizes: Dict[str, int] = {}
 
         reporter.begin("Read disk usage")
         disk = disk_snapshot()
@@ -2859,13 +2923,40 @@ class MintCleanerApp(tk.Tk):
                     patterns[key] = discovered[key]
                 size = self._measure_key(key, patterns)
                 sizes[key] = size
+                matches[key] = match_key(key, patterns, match_sizes)
                 reporter.live({"sizes": {key: size}})
                 reporter.end(human_size(size))
             except Exception as exc:
                 sizes[key] = 0
                 reporter.end(f"failed: {exc}", failed=True)
 
-        return {"sizes": sizes, "discovered": discovered, "disk": disk}
+        return {
+            "sizes": sizes,
+            "discovered": discovered,
+            "disk": disk,
+            "entries": merge_entries(matches),
+        }
+
+    def _refresh_space_views(self, select: bool = False) -> None:
+        """
+        Redraw the chart and the list for the categories that are checked now.
+
+        The two tabs are added after the first scan, next to the user tab.
+
+        :param select: Switch to the chart tab, used right after a scan.
+        """
+        if not self.space_entries:
+            return
+        selected = {key for key, value in selection_from_vars(self).items() if value}
+        tree = build_tree(self.space_entries, selected, os.path.expanduser("~"), self.username)
+        self.space_chart.show(tree)
+        self.space_list.show(tree)
+        tabs = self.notebook.tabs()
+        for frame, title in ((self.space_chart, CHART_TAB_TITLE), (self.space_list, LIST_TAB_TITLE)):
+            if str(frame) not in tabs:
+                self.notebook.add(frame, text=title)
+        if select:
+            self.notebook.select(self.space_chart)
 
     def _apply_scan_result(self, result: Optional[Dict[str, Any]]) -> None:
         """
@@ -2885,8 +2976,10 @@ class MintCleanerApp(tk.Tk):
 
         self.sizes_before = sizes
         self.disk_now = result["disk"]
+        self.space_entries = result.get("entries", {})
         self._update_disk_line()
         self._show_projection()
+        self._refresh_space_views(select=True)
         log_append(
             self.log,
             f"Sizes refreshed, total measurable: {human_size(sum(sizes.values()))}. "
@@ -3253,7 +3346,7 @@ class MintCleanerApp(tk.Tk):
 
         free_now = primary_free_bytes(self.disk_now)
         selection = selection_from_vars(self)
-        potential = selected_potential_bytes(self.sizes_before, selection)
+        potential = selected_potential_bytes(self.sizes_before, selection, self.space_entries)
 
         self._set_table_captions(PREVIEW_TABLE_CAPTIONS)
         for key, value in projection_table_row(free_now, potential).items():
@@ -3282,7 +3375,9 @@ class MintCleanerApp(tk.Tk):
         Write the projection for the current selection as a table into the log.
         """
         free_now = primary_free_bytes(self.disk_now)
-        potential = selected_potential_bytes(self.sizes_before, selection_from_vars(self))
+        potential = selected_potential_bytes(
+            self.sizes_before, selection_from_vars(self), self.space_entries
+        )
         row = projection_table_row(free_now, potential)
 
         log_append(self.log, "")
@@ -3361,6 +3456,7 @@ def helper_main() -> None:
     - rm_rf_patterns
     - run_root_cmds
     - get_size (compute total size of root patterns)
+    - get_matches (size of every single match of root patterns)
     """
     # Belt-and-suspenders: sanitize again in case imports restored session vars.
     sanitize_helper_environment()
@@ -3433,6 +3529,10 @@ def helper_main() -> None:
                 patterns: List[str] = args.get("patterns") or []
                 size = _size_of_patterns(patterns)
                 send_ok(size)
+
+            elif action == "get_matches":
+                match_patterns: List[str] = args.get("patterns") or []
+                send_ok(measure_matches(match_patterns, _size_of_path, is_protected_path))
 
             elif action == "rm_rf_patterns":
                 pats: List[str] = args.get("patterns") or []

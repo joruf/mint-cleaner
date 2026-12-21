@@ -116,6 +116,20 @@ class ResultTableTests(unittest.TestCase):
 
         self.assertEqual(MINT_CLEANER.selected_potential_bytes(sizes, selection), 100 * MIB)
 
+    def test_selected_potential_bytes_counts_shared_folders_once(self):
+        from services.space_tree import SpaceEntry
+
+        entries = {
+            "/var/cache/apt/archives": SpaceEntry("/var/cache/apt/archives", 300 * MIB, {"apt", "apt_cache"}),
+            "/tmp/x": SpaceEntry("/tmp/x", 50 * MIB, {"tmp"}),
+        }
+        sizes = {"apt": 300 * MIB, "apt_cache": 300 * MIB, "tmp": 50 * MIB, "journal": 7 * MIB}
+        selection = {"apt": True, "apt_cache": True, "tmp": True, "journal": True}
+        # journal has no entry (its measurement failed), so its size is added.
+        self.assertEqual(
+            MINT_CLEANER.selected_potential_bytes(sizes, selection, entries), 357 * MIB
+        )
+
     def test_selected_potential_bytes_without_selection(self):
         self.assertEqual(MINT_CLEANER.selected_potential_bytes({"tmp": 5 * MIB}, {}), 0)
 
